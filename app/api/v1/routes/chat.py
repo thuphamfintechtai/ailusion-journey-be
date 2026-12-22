@@ -2,7 +2,7 @@ import json
 from collections.abc import AsyncIterator
 from typing import Annotated
 
-from fastapi import APIRouter, Query, status
+from fastapi import APIRouter, Path, Query, Response, status
 from fastapi.responses import StreamingResponse
 
 from app.api.deps import CurrentUser, DbSession, LlmClient, RedisClient, SessionFactory
@@ -15,11 +15,13 @@ from app.schemas.chat import (
     ChatReply,
     ChatSend,
     ChatThread,
+    PlanJob,
     TripInfo,
     TripState,
 )
 from app.schemas.common import Page
-from app.services import chat_service
+from app.schemas.plan import PLAN_THREAD_ID
+from app.services import chat_service, plan_jobs
 
 router = APIRouter(prefix="/chat", tags=["chat"])
 
@@ -100,8 +102,10 @@ async def list_threads(
 
 
 @router.get("/threads/{thread_id}", response_model=ChatHistory)
-async def get_history(thread_id: str, user: CurrentUser, db: DbSession) -> ChatHistory:
-    return await chat_service.get_history(db=db, user_id=user.id, thread_id=thread_id)
+async def get_history(
+    thread_id: str, user: CurrentUser, db: DbSession, redis: RedisClient
+) -> ChatHistory:
+    return await chat_service.get_history(db=db, redis=redis, user_id=user.id, thread_id=thread_id)
 
 
 @router.get("/threads/{thread_id}/trip-info", response_model=TripState)
@@ -120,40 +124,76 @@ async def confirm_trip(
     )
 
 
-@router.post("/plan", response_model=ChatPlanReply)
+@router.get("/plans/{plan_thread_id}", response_model=PlanJob)
+async def plan_job(
+    plan_thread_id: Annotated[str, Path(pattern=PLAN_THREAD_ID)],
+    user: CurrentUser,
+    redis: RedisClient,
+) -> PlanJob:
+    """State of a plan started with `background: true`: running, done or failed (with why).
+
+    Once `done`, read the plan from the conversation (`GET /chat/threads/{thread_id}`).
+    """
+    return await plan_jobs.get(redis=redis, user_id=user.id, plan_thread_id=plan_thread_id)
+
+
+@router.post("/plan", response_model=ChatPlanReply | PlanJob)
 async def plan_in_new_chat(
     data: ChatPlanCreate,
     user: CurrentUser,
     db: DbSession,
     redis: RedisClient,
+    sessions: SessionFactory,
     llm: LlmClient,
-) -> ChatPlanReply:
+    response: Response,
+) -> ChatPlanReply | PlanJob:
     """ "Lập lộ trình" from an empty chat: start a conversation, then plan as below.
 
     The new conversation's id is `thread_id` in the reply.
     """
-    return await chat_service.plan_in_chat(
-        db=db, redis=redis, client=llm, user_id=user.id, thread_id=None, data=data
+    result = await chat_service.plan_in_chat(
+        db=db,
+        session_factory=sessions,
+        redis=redis,
+        client=llm,
+        user_id=user.id,
+        thread_id=None,
+        data=data,
     )
+    if isinstance(result, PlanJob):
+        response.status_code = status.HTTP_202_ACCEPTED
+    return result
 
 
-@router.post("/threads/{thread_id}/plan", response_model=ChatPlanReply)
+@router.post("/threads/{thread_id}/plan", response_model=ChatPlanReply | PlanJob)
 async def plan_in_chat(
     thread_id: str,
     data: ChatPlanCreate,
     user: CurrentUser,
     db: DbSession,
     redis: RedisClient,
+    sessions: SessionFactory,
     llm: LlmClient,
-) -> ChatPlanReply:
+    response: Response,
+) -> ChatPlanReply | PlanJob:
     """ "Lập lộ trình" in the chat's trip form: build the plan and keep it in the conversation.
 
-    Takes 20-60 s. Send `form.thread_id` and open `GET /plan/{form.thread_id}/events`
-    alongside to show progress. The plan and the confirmed form are saved as two messages.
+    Takes minutes: send `background: true` (see `ChatPlanCreate`) and open
+    `GET /plan/{plan_thread_id}/events` alongside to show progress. The plan and the
+    confirmed form are saved as two messages.
     """
-    return await chat_service.plan_in_chat(
-        db=db, redis=redis, client=llm, user_id=user.id, thread_id=thread_id, data=data
+    result = await chat_service.plan_in_chat(
+        db=db,
+        session_factory=sessions,
+        redis=redis,
+        client=llm,
+        user_id=user.id,
+        thread_id=thread_id,
+        data=data,
     )
+    if isinstance(result, PlanJob):
+        response.status_code = status.HTTP_202_ACCEPTED
+    return result
 
 
 @router.patch("/threads/{thread_id}", response_model=ChatThread)

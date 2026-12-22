@@ -24,9 +24,10 @@ from typing import Any
 import httpx
 from redis.asyncio import Redis
 from sqlalchemy import delete, exists, func, or_, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import AppError, NotFoundError
 from app.models.chat import Conversation, Message
 from app.schemas.chat import (
     ChatHistory,
@@ -36,10 +37,11 @@ from app.schemas.chat import (
     ChatReply,
     ChatThread,
     MissingField,
+    PlanJob,
     TripInfo,
     TripState,
 )
-from app.services import llm_client, plan_service
+from app.services import llm_client, plan_jobs, plan_service
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +69,7 @@ async def send_message(
     conversation = await _owned(db, user_id, thread_id) if thread_id else None
     resolved = thread_id or _new_thread_id()
     history = await _recent_messages(db, conversation)
+    await db.commit()  # give the connection back while the assistant thinks
 
     body = await llm_client.send_message(
         client, message=message, thread_id=resolved, user_id=str(user_id), history=history
@@ -170,17 +173,32 @@ async def list_threads(
     return [_thread(c) for c in rows], int(total or 0)
 
 
-async def get_history(*, db: AsyncSession, user_id: uuid.UUID, thread_id: str) -> ChatHistory:
+async def get_history(
+    *, db: AsyncSession, redis: Redis, user_id: uuid.UUID, thread_id: str
+) -> ChatHistory:
     conversation = await _owned(db, user_id, thread_id)
-    rows = await db.scalars(
-        select(Message).where(Message.conversation_id == conversation.id).order_by(Message.id)
-    )
+    # Read before the messages: a plan finishing in between then shows up at least once.
+    plan_job = await plan_jobs.of_conversation(redis=redis, user_id=user_id, thread_id=thread_id)
+    rows = (
+        await db.scalars(
+            select(Message).where(Message.conversation_id == conversation.id).order_by(Message.id)
+        )
+    ).all()
+    if (
+        plan_job
+        and plan_job.status == "failed"
+        and plan_job.started_at
+        and rows
+        and _timestamp(rows[-1].created_at) > plan_job.started_at
+    ):
+        plan_job = None  # the user has moved on and kept chatting: do not bring it back
     return ChatHistory(
         thread_id=conversation.id,
         messages=[
             ChatMessage(role=m.role, content=m.content, plan=m.plan, created_at=m.created_at)
             for m in rows
         ],
+        plan_job=plan_job,
     )
 
 
@@ -194,6 +212,7 @@ async def trip_info(
     messages once (one LLM call).
     """
     conversation = await _owned(db, user_id, thread_id)
+    await db.commit()  # give the connection back while waiting for the LLM service
     state = TripState.model_validate(
         await llm_client.get_trip(client, thread_id=thread_id, user_id=str(user_id))
     )
@@ -203,6 +222,7 @@ async def trip_info(
     messages = await _recent_messages(db, conversation, limit=TRIP_INFO_MESSAGES)
     if not any(m["role"] == "human" for m in messages):
         return state
+    await db.commit()
     info = TripInfo.model_validate(await llm_client.extract_trip_info(client, messages=messages))
     return TripState(info=info, missing=_missing(info))
 
@@ -217,6 +237,7 @@ async def confirm_trip(
 ) -> TripState:
     """Save the form as the user confirmed it, before the plan is built from it."""
     await _owned(db, user_id, thread_id)
+    await db.commit()
     body = await llm_client.confirm_trip(
         client, thread_id=thread_id, user_id=str(user_id), info=info.model_dump(mode="json")
     )
@@ -226,12 +247,13 @@ async def confirm_trip(
 async def plan_in_chat(
     *,
     db: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
     redis: Redis,
     client: httpx.AsyncClient,
     user_id: uuid.UUID,
     thread_id: str | None,
     data: ChatPlanCreate,
-) -> ChatPlanReply:
+) -> ChatPlanReply | PlanJob:
     """Build the plan from the chat's form and keep it in the conversation.
 
     The confirmed form is saved first (so later turns use exactly it), then the plan runs
@@ -240,41 +262,113 @@ async def plan_in_chat(
     conversation shows them, and the assistant can talk about the plan.
 
     No `thread_id` (planning from an empty chat): a conversation is started first, like the
-    first chat message does, and its id comes back in the reply.
+    first chat message does, and its id comes back in the reply. It is removed again if the
+    plan fails, so failed tries do not pile up as empty conversations.
+
+    The plan runs as a background task (`plan_jobs`) either way; `data.background` decides
+    whether we answer now with the job or wait for the plan.
     """
-    if thread_id:
-        conversation = await _owned(db, user_id, thread_id)
-    else:
+    plan_thread_id = data.plan_thread_id or plan_service.new_thread_id()
+    if data.background and data.plan_thread_id:
+        # The same request sent again (the first answer got lost on the way): same plan.
+        try:
+            return await plan_jobs.get(redis=redis, user_id=user_id, plan_thread_id=plan_thread_id)
+        except NotFoundError:
+            pass
+
+    form = {k: v for k, v in data.form.items() if k not in ("thread_id", "user_id")}
+    is_new = thread_id is None
+    if thread_id is None:
         title = f"Lập lộ trình {data.form.get('destination') or ''}".strip()
         conversation = _new_conversation(_new_thread_id(), user_id, title)
         db.add(conversation)
-        await db.commit()
-        thread_id = conversation.id
-    if data.trip is not None:
-        await llm_client.confirm_trip(
-            client,
-            thread_id=thread_id,
-            user_id=str(user_id),
-            info=data.trip.model_dump(mode="json"),
-        )
-    plan_thread_id = data.plan_thread_id or plan_service.new_thread_id()
-    form = {k: v for k, v in data.form.items() if k not in ("thread_id", "user_id")}
+    else:
+        conversation = await _owned(db, user_id, thread_id)
+    chat_id = conversation.id
+    await db.commit()  # also gives the connection back: the plan takes minutes
+
+    async def work() -> ChatPlanReply:
+        try:
+            return await _build_plan(
+                session_factory=session_factory,
+                redis=redis,
+                client=client,
+                user_id=user_id,
+                chat_id=chat_id,
+                plan_thread_id=plan_thread_id,
+                form=form,
+                trip=data.trip,
+            )
+        except AppError:
+            if is_new:
+                await _delete_if_empty(session_factory, chat_id)
+            raise
+
+    job = plan_jobs.new_job(plan_thread_id=plan_thread_id, thread_id=chat_id, form=form)
+    try:
+        task = await plan_jobs.start(redis=redis, user_id=user_id, job=job, work=work)
+    except AppError:
+        if is_new:
+            await _delete_if_empty(session_factory, chat_id)
+        raise
+    if data.background:
+        return job
+    # Shielded: a client that hangs up must not stop the plan, it is saved for later.
+    return await asyncio.shield(task)
+
+
+async def _build_plan(
+    *,
+    session_factory: async_sessionmaker[AsyncSession],
+    redis: Redis,
+    client: httpx.AsyncClient,
+    user_id: uuid.UUID,
+    chat_id: str,
+    plan_thread_id: str,
+    form: dict[str, Any],
+    trip: TripInfo | None,
+) -> ChatPlanReply:
     async with plan_service.claimed(redis, user_id, plan_thread_id):
+        if trip is not None:
+            await llm_client.confirm_trip(
+                client,
+                thread_id=chat_id,
+                user_id=str(user_id),
+                info=trip.model_dump(mode="json"),
+            )
         body = await llm_client.chat_plan(
             client,
-            chat_thread_id=thread_id,
+            chat_thread_id=chat_id,
             form=form,
             plan_thread_id=plan_thread_id,
             user_id=str(user_id),
         )
-    reply = ChatPlanReply.model_validate({**body, "thread_id": thread_id})
-    # Saved either way: the plan, or the follow-up questions (status need_info) — reopening
-    # the chat shows them with their answer buttons, as the LLM service also remembers them.
-    _append(db, conversation, "human", reply.request_text)
-    # Keep the whole plan with the answer: reopening the chat shows the 3 options again.
-    _append(db, conversation, "ai", reply.reply, plan={"form": form, "result": reply.plan})
-    await db.commit()
-    return reply
+        reply = ChatPlanReply.model_validate({**body, "thread_id": chat_id})
+        async with session_factory() as db:
+            conversation = await db.get(Conversation, chat_id)
+            if conversation is None:
+                raise NotFoundError("Hội thoại đã bị xoá trong lúc lập lộ trình")
+            # Saved either way: the plan, or the follow-up questions (status need_info) —
+            # reopening the chat shows them with their answer buttons, as the LLM service also
+            # remembers them.
+            _append(db, conversation, "human", reply.request_text)
+            # Keep the whole plan with the answer: reopening the chat shows the 3 options again.
+            _append(db, conversation, "ai", reply.reply, plan={"form": form, "result": reply.plan})
+            await db.commit()
+        return reply
+
+
+async def _delete_if_empty(
+    session_factory: async_sessionmaker[AsyncSession], thread_id: str
+) -> None:
+    try:
+        async with session_factory() as db:
+            has_message = exists().where(Message.conversation_id == thread_id)
+            await db.execute(delete(Conversation).where(Conversation.id == thread_id, ~has_message))
+            await db.commit()
+    except SQLAlchemyError:
+        # Cleanup only; the error the user needs to see is the plan's.
+        logger.exception("Could not remove the empty conversation %s", thread_id)
 
 
 async def rename_thread(
@@ -392,6 +486,11 @@ def _new_conversation(thread_id: str, user_id: uuid.UUID, first_message: str) ->
         updated_at=now,
         last_active_at=now,
     )
+
+
+def _timestamp(moment: datetime) -> float:
+    # SQLite (tests) drops the timezone; everything we store is UTC.
+    return (moment if moment.tzinfo else moment.replace(tzinfo=UTC)).timestamp()
 
 
 def _title(text: str) -> str:

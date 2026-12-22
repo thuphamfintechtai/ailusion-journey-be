@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -42,9 +42,26 @@ class ChatMessage(BaseModel):
     created_at: datetime | None = None
 
 
+class PlanJob(BaseModel):
+    """A plan being built in the background. Once `done`, it is in the conversation's messages."""
+
+    plan_thread_id: str
+    thread_id: str = Field(default="", description="The conversation the plan belongs to")
+    status: Literal["running", "done", "failed"]
+    form: dict[str, Any] = Field(default_factory=dict)
+    started_at: float | None = Field(default=None, description="Unix time, seconds")
+    error: str | None = Field(default=None, description="Vì sao không lập được, để hiện cho user")
+    code: str | None = Field(
+        default=None, description="Mã lỗi, vd plan_interrupted | validation_error"
+    )
+
+
 class ChatHistory(BaseModel):
     thread_id: str
     messages: list[ChatMessage]
+    plan_job: PlanJob | None = Field(
+        default=None, description="The last plan, only while it is running or if it failed"
+    )
 
 
 class ChatThread(BaseModel):
@@ -120,11 +137,16 @@ class ChatPlanCreate(BaseModel):
     service owns its schema and validation, so it is forwarded as is; a 422 upstream comes back
     as a 422. `plan_thread_id` (client-made, `plan-` + 16 hex) lets the browser follow progress
     on `GET /plan/{plan_thread_id}/events`. `trip` is the chat form as the user confirmed it.
+
+    `background: true` answers 202 with a `PlanJob` right away; follow it on
+    `GET /chat/plans/{plan_thread_id}`. Without it the response waits for the whole plan, which
+    a proxy may cut after ~100 s (the plan is still saved in the conversation).
     """
 
     form: dict[str, Any]
     plan_thread_id: str | None = Field(default=None, pattern=PLAN_THREAD_ID)
     trip: TripInfo | None = None
+    background: bool = False
 
 
 class ChatPlanReply(BaseModel):

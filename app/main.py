@@ -14,6 +14,7 @@ from app.core.logging import setup_logging
 from app.core.middleware import REQUEST_ID_HEADER, RequestContextMiddleware
 from app.core.redis import create_redis
 from app.db.session import engine
+from app.services import plan_jobs
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await plan_jobs.shutdown()
         await app.state.llm.aclose()
         await app.state.redis.aclose()
         await engine.dispose()

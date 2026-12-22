@@ -92,10 +92,13 @@ tests/                      # pytest + httpx
 | GET / PUT | `/api/v1/chat/threads/{id}/trip-info` | Form chuyến đi trợ lý đã điền từ cuộc trò chuyện / người dùng xác nhận form |
 | POST | `/api/v1/chat/plan` | Lập lộ trình từ khung chat trống: tạo hội thoại mới rồi lập như dòng dưới, trả `thread_id` |
 | POST | `/api/v1/chat/threads/{id}/plan` | Lập lộ trình từ form của trang chat; có phương án thì lưu vào hội thoại (`messages.plan`) |
+| GET | `/api/v1/chat/plans/{plan_thread_id}` | Trạng thái lộ trình chạy nền: `running` / `done` / `failed` (kèm lý do) |
 | POST | `/api/v1/plan` | Lập lộ trình từ form (trang `/plan`), trả nguyên `ItineraryResponse` của service LLM |
 | GET | `/api/v1/plan/{thread_id}/events` | Tiến độ từng bước của một lần lập lộ trình (SSE) |
 
 **Về token:** access token sống ngắn (mặc định 30 phút) và không bị thu hồi khi logout; refresh token (7 ngày) được xoay vòng mỗi lần `/refresh`, và `jti` của token đã dùng/đã logout được lưu trong Redis tới khi hết hạn.
+
+**Lập lộ trình chạy nền:** gửi `background: true` kèm `plan_thread_id` thì API trả 202 ngay, lộ trình chạy tiếp dù người dùng tải lại trang hay mất mạng (chờ trong một request thì proxy có thể cắt sau khoảng 100 giây). Hỏi trạng thái ở `GET /chat/plans/{plan_thread_id}`; xong thì đọc lộ trình trong hội thoại. `GET /chat/threads/{id}` có `plan_job` khi lộ trình đang chạy hoặc vừa hỏng. Mỗi người chỉ chạy một lộ trình một lúc (409 `plan_running`). API khởi động lại giữa chừng thì lộ trình báo `plan_interrupted`, không treo mãi.
 
 **Quên mật khẩu:** `forgot-password` trả cùng một response (202) dù email có tồn tại hay không, và gửi email trong background task nên thời gian phản hồi cũng không lộ. Link có dạng `{FRONTEND_URL}/reset-password?token=...`; token là JWT loại `reset` (không dùng thay access/refresh token được), sống `PASSWORD_RESET_TOKEN_EXPIRE_MINUTES` phút (mặc định 30), chỉ dùng được một lần (`jti` đánh dấu trong Redis) và tự mất hiệu lực khi mật khẩu đã đổi. Đặt lại thành công thì mọi refresh token cấp trước đó bị từ chối (access token cũ vẫn sống tới khi hết hạn). Email gửi qua SMTP (`SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM`, `SMTP_TLS`); để trống `SMTP_HOST` khi dev thì link được in ra log (INFO) thay vì gửi.
 

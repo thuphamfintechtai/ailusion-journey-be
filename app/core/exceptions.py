@@ -3,6 +3,7 @@ import logging
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 logger = logging.getLogger(__name__)
 
@@ -83,18 +84,25 @@ async def _app_error_handler(_: Request, exc: Exception) -> JSONResponse:
 
 
 async def _database_error_handler(request: Request, exc: Exception) -> JSONResponse:
-    """Lost the database connection mid-request: say so, as a 503 the client can retry.
+    """Lost the database connection mid-request, or none was free: a 503 the client can retry.
 
     Registered for `DBAPIError` so it runs inside the CORS middleware — the generic
     `Exception` handler runs outside it, and a browser would then see a bare network error.
     SQLAlchemy has already dropped the dead connections, so a retry gets a fresh one.
     """
+    if isinstance(exc, PoolTimeoutError):
+        logger.warning("No free database connection for %s %s", request.method, request.url.path)
+        return _database_unavailable()
     assert isinstance(exc, DBAPIError)
     if not (exc.connection_invalidated or isinstance(exc, (InterfaceError, OperationalError))):
         return await _unhandled_error_handler(request, exc)
     logger.warning(
         "Database connection lost on %s %s: %s", request.method, request.url.path, exc.orig
     )
+    return _database_unavailable()
+
+
+def _database_unavailable() -> JSONResponse:
     return JSONResponse(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         content={
@@ -115,4 +123,5 @@ async def _unhandled_error_handler(request: Request, exc: Exception) -> JSONResp
 def register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(AppError, _app_error_handler)
     app.add_exception_handler(DBAPIError, _database_error_handler)
+    app.add_exception_handler(PoolTimeoutError, _database_error_handler)
     app.add_exception_handler(Exception, _unhandled_error_handler)
