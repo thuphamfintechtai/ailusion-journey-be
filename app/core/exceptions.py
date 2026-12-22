@@ -74,6 +74,16 @@ class UpstreamError(AppError):
     message = "Upstream service unavailable"
 
 
+class TooManyRequestsError(AppError):
+    status_code = status.HTTP_429_TOO_MANY_REQUESTS
+    code = "too_many_requests"
+
+    def __init__(self, *, retry_after: int) -> None:
+        minutes = max(1, -(-retry_after // 60))
+        super().__init__(f"Bạn đã thử quá nhiều lần. Vui lòng thử lại sau {minutes} phút.")
+        self.headers = {"Retry-After": str(retry_after)}
+
+
 async def _app_error_handler(_: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, AppError)
     return JSONResponse(

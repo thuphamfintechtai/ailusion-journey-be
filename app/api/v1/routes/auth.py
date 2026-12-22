@@ -1,9 +1,10 @@
 from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, Depends, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Request, status
 from fastapi.security import OAuth2PasswordRequestForm
 
 from app.api.deps import DbSession, RedisClient
+from app.core.exceptions import UnauthorizedError, UpstreamError
 from app.schemas.auth import (
     ForgotPasswordRequest,
     ForgotPasswordResponse,
@@ -13,32 +14,59 @@ from app.schemas.auth import (
     TokenPair,
 )
 from app.schemas.user import UserCreate, UserRead
-from app.services import auth_service, email_service, user_service
+from app.services import auth_service, email_service, rate_limit, user_service
 
 FORGOT_PASSWORD_DETAIL = "Nếu email tồn tại, liên kết đặt lại mật khẩu đã được gửi."  # noqa: S105
+EMAIL_UNAVAILABLE_DETAIL = (
+    "Hệ thống chưa gửi được email đặt lại mật khẩu. Vui lòng liên hệ người quản trị."
+)
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
 @router.post("/register", response_model=UserRead, status_code=status.HTTP_201_CREATED)
-async def register(data: UserCreate, db: DbSession) -> UserRead:
+async def register(
+    data: UserCreate, request: Request, db: DbSession, redis: RedisClient
+) -> UserRead:
+    await rate_limit.hit(redis, rate_limit.REGISTER_ADDRESS, rate_limit.client_address(request))
     user = await user_service.create_user(db, data)
     return UserRead.model_validate(user)
 
 
 @router.post("/login", response_model=TokenPair)
-async def login(data: LoginRequest, db: DbSession, redis: RedisClient) -> TokenPair:
+async def login(
+    data: LoginRequest, request: Request, db: DbSession, redis: RedisClient
+) -> TokenPair:
     """Log in with a JSON body. Use this from the frontend."""
-    user = await auth_service.authenticate(db, data.email, data.password)
-    return await auth_service.start_session(redis, user)
+    return await _login(data.email, data.password, request, db, redis)
 
 
 @router.post("/token", response_model=TokenPair)
 async def login_oauth2_form(
-    form: Annotated[OAuth2PasswordRequestForm, Depends()], db: DbSession, redis: RedisClient
+    form: Annotated[OAuth2PasswordRequestForm, Depends()],
+    request: Request,
+    db: DbSession,
+    redis: RedisClient,
 ) -> TokenPair:
     """OAuth2 password flow (form data, `username` = email). Used by Swagger's Authorize button."""
-    user = await auth_service.authenticate(db, form.username, form.password)
+    return await _login(form.username, form.password, request, db, redis)
+
+
+async def _login(
+    email: str, password: str, request: Request, db: DbSession, redis: RedisClient
+) -> TokenPair:
+    """429 after too many wrong passwords, for this account from this address or overall."""
+    address = rate_limit.client_address(request)
+    account = f"{email.strip().lower()}|{address}"
+    await rate_limit.check(redis, rate_limit.LOGIN_ACCOUNT, account)
+    await rate_limit.check(redis, rate_limit.LOGIN_ADDRESS, address)
+    try:
+        user = await auth_service.authenticate(db, email, password)
+    except UnauthorizedError:
+        await rate_limit.hit(redis, rate_limit.LOGIN_ACCOUNT, account)
+        await rate_limit.hit(redis, rate_limit.LOGIN_ADDRESS, address)
+        raise
+    await rate_limit.clear(redis, rate_limit.LOGIN_ACCOUNT, account)
     return await auth_service.start_session(redis, user)
 
 
@@ -58,10 +86,19 @@ async def logout(data: RefreshRequest, redis: RedisClient) -> None:
     status_code=status.HTTP_202_ACCEPTED,
 )
 async def forgot_password(
-    data: ForgotPasswordRequest, db: DbSession, background_tasks: BackgroundTasks
+    data: ForgotPasswordRequest,
+    request: Request,
+    db: DbSession,
+    redis: RedisClient,
+    background_tasks: BackgroundTasks,
 ) -> ForgotPasswordResponse:
     """Email a password reset link. Same response whether or not the email exists;
-    the email is sent after the response so timing doesn't reveal it either."""
+    the email is sent after the response so timing doesn't reveal it either.
+    503 `email_unavailable` when this server cannot send email at all."""
+    if not email_service.can_send():
+        raise UpstreamError(EMAIL_UNAVAILABLE_DETAIL, code="email_unavailable")
+    await rate_limit.hit(redis, rate_limit.FORGOT_ADDRESS, rate_limit.client_address(request))
+    await rate_limit.hit(redis, rate_limit.FORGOT_EMAIL, data.email.lower())
     reset = await auth_service.create_password_reset(db, data.email)
     if reset is not None:
         user, token = reset

@@ -1,6 +1,7 @@
 """Outgoing email over SMTP (stdlib smtplib, run in a worker thread).
 
-With SMTP_HOST empty (local dev) nothing is sent: the email is logged at INFO instead.
+With SMTP_HOST empty nothing is sent. In local dev the email is logged at INFO instead; anywhere
+else it is not, because it holds a working password reset link.
 """
 
 import asyncio
@@ -12,6 +13,11 @@ from urllib.parse import urlencode
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+
+
+def can_send() -> bool:
+    """Whether an email gets somewhere: a real server, or the log in local dev."""
+    return bool(settings.SMTP_HOST) or settings.ENVIRONMENT == "local"
 
 
 def password_reset_link(token: str) -> str:
@@ -29,6 +35,9 @@ def _send_smtp(message: EmailMessage) -> None:
 
 async def send_email(to: str, subject: str, text: str, html: str | None = None) -> None:
     if not settings.SMTP_HOST:
+        if settings.ENVIRONMENT != "local":
+            logger.error("SMTP_HOST not set, email not sent: %s", subject)
+            return
         logger.info(
             "SMTP_HOST not set, email not sent. To: %s | Subject: %s\n%s", to, subject, text
         )

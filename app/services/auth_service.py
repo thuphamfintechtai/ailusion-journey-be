@@ -109,10 +109,11 @@ async def refresh_tokens(db: AsyncSession, redis: Redis, refresh_token: str) -> 
     if await _issued_before_password_reset(redis, payload):
         raise UnauthorizedError("Token has been revoked")
     await require_session(redis, payload)
+    # Before revoking: if the database fails here, the client keeps a token it can retry with.
+    user = await get_token_user(db, payload)
     if not await _revoke(redis, payload):
         raise UnauthorizedError("Token has been revoked")
 
-    user = await get_token_user(db, payload)
     # Same session, kept alive for another refresh period.
     await redis.expire(f"{_SESSION_KEY_PREFIX}{payload.sid}", _SESSION_TTL)
     await redis.expire(f"{_USER_SESSIONS_KEY_PREFIX}{payload.sub}", _SESSION_TTL)
